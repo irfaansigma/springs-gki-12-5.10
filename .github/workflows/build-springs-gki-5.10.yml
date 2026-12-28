@@ -184,6 +184,22 @@ jobs:
                   print("OK: duplikasi __skb_unclone_keeptruesize dibersihkan.")
           PYEOF
 
+          # Pastikan ksu_susfs_symbol_hide terdeklarasi jika scripts/kallsyms.c memakainya
+          python3 - << 'PYEOF'
+          import pathlib, re
+
+          pk = pathlib.Path("scripts/kallsyms.c")
+          if pk.exists():
+              ks = pk.read_text(encoding="utf-8")
+              if "ksu_susfs_symbol_hide" in ks and not re.search(r'\bint\s+ksu_susfs_symbol_hide\b', ks):
+                  m_inc = list(re.finditer(r'^#include\s+[<"].+[>"]\s*$', ks, flags=re.M))
+                  if m_inc:
+                      pos = m_inc[-1].end()
+                      ks = ks[:pos] + "\nstatic int ksu_susfs_symbol_hide = 0;\n" + ks[pos:]
+                      pk.write_text(ks, encoding="utf-8")
+                      print("OK: Menambahkan deklarasi static int ksu_susfs_symbol_hide = 0; di scripts/kallsyms.c")
+          PYEOF
+
           KERNEL_VER=$(make kernelversion)
           echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
           echo "Versi kernel setelah upstream: ${KERNEL_VER}"
