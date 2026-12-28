@@ -1,0 +1,539 @@
+name: Build springs gki 5.10
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_branch:
+        description: "Branch di ramabondanp/android_kernel_common-5.10 (fallback otomatis ke branch default jika tidak ada)"
+        required: true
+        default: "android12-5.10-staging"
+        type: string
+      selinux_mode:
+        description: "Mode SELinux boot kernel"
+        required: true
+        default: "enforcing"
+        type: choice
+        options:
+          - enforcing
+          - permissive
+      upstream_to_276:
+        description: "Upstream otomatis ke Linux 5.10.276 via patch incremental resmi kernel.org"
+        required: true
+        default: true
+        type: boolean
+      ksu_ref:
+        description: "Tag/branch KernelSU-Next (default rilis resmi terbaru v3.4.2)"
+        required: true
+        default: "v3.4.2"
+        type: string
+      enable_susfs:
+        description: "Pasang SUSFS gki-android12-5.10 (opsional, biarkan false jika ingin build paling bersih)"
+        required: true
+        default: false
+        type: boolean
+      local_version:
+        description: "Suffix nama kernel (localversion)"
+        required: true
+        default: "-springs"
+        type: string
+      enable_daily_tweaks:
+        description: "Aktifkan tweak aman harian (ThinLTO, -O2, HZ 300, ZRAM LZ4/ZSTD, F2FS LZ4, BBR/CAKE, matikan SCHED_DEBUG/KSM)"
+        required: true
+        default: true
+        type: boolean
+      enable_iosched_all:
+        description: "Aktifkan I/O scheduler ADIOS (jika tersedia/di-patch), BFQ, mq-deadline, dan Kyber"
+        required: true
+        default: true
+        type: boolean
+      adios_patch_url:
+        description: "URL raw patch ADIOS 5.10 opsional (atau taruh di folder patches/adios/*.patch)"
+        required: false
+        default: ""
+        type: string
+      enable_schedhorizon:
+        description: "Aktifkan governor CPU schedhorizon (jika tersedia/di-patch; boot default tetap schedutil)"
+        required: true
+        default: true
+        type: boolean
+      schedhorizon_patch_url:
+        description: "URL raw patch schedhorizon 5.10 opsional (atau taruh di folder patches/schedhorizon/*.patch)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile springs gki 5.10 (${{ inputs.selinux_mode }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Bersihkan disk runner biar lega
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/lib/android \
+                      /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost \
+                      /usr/share/swift || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install dependensi build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libncurses5-dev libssl-dev lz4 \
+            python3 python3-pip rsync tar unzip zip zstd
+          git config --global user.name "springs-builder"
+          git config --global user.email "builder@users.noreply.github.com"
+
+      - name: Siapkan ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-springs-gki510-${{ inputs.src_branch }}-${{ inputs.selinux_mode }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-springs-gki510-${{ inputs.src_branch }}-${{ inputs.selinux_mode }}-
+            ccache-springs-gki510-${{ inputs.src_branch }}-
+            ccache-springs-gki510-
+
+      - name: Checkout repo workflow (untuk membaca folder patches/ lokal jika ada)
+        uses: actions/checkout@v4
+        with:
+          path: repo_files
+
+      - name: Clone source kernel ramabondanp/android_kernel_common-5.10
+        working-directory: ${{ github.workspace }}
+        env:
+          REQ_BRANCH: ${{ inputs.src_branch }}
+        run: |
+          REPO_URL="https://github.com/ramabondanp/android_kernel_common-5.10.git"
+          TARGET_BRANCH="$REQ_BRANCH"
+
+          if ! git ls-remote --exit-code --heads "$REPO_URL" "$TARGET_BRANCH" >/dev/null 2>&1; then
+            echo "::warning::Branch '${TARGET_BRANCH}' tidak ditemukan, mencari branch default repo..."
+            TARGET_BRANCH=$(git ls-remote --symref "$REPO_URL" HEAD | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2}')
+            echo "Menggunakan branch default: ${TARGET_BRANCH}"
+          fi
+
+          git clone --depth=50 "$REPO_URL" -b "$TARGET_BRANCH" ksrc
+          cd ksrc
+          KERNEL_VER=$(make kernelversion)
+          echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
+          echo "SRC_BRANCH_USED=${TARGET_BRANCH}" >> "$GITHUB_ENV"
+          echo "Detected base kernel version: ${KERNEL_VER} (branch: ${TARGET_BRANCH})"
+
+      - name: Upstream bersih ke Linux 5.10.276 (patch incremental kernel.org)
+        if: ${{ inputs.upstream_to_276 }}
+        working-directory: ${{ github.workspace }}/ksrc
+        run: |
+          TARGET_SUB=276
+          CUR_SUB=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}')
+          echo "SUBLEVEL awal: ${CUR_SUB}, target: ${TARGET_SUB}"
+
+          if [ "$CUR_SUB" -ge "$TARGET_SUB" ]; then
+            echo "Source sudah di 5.10.${CUR_SUB} (>= 5.10.${TARGET_SUB}), skip upstream."
+          else
+            while [ "$CUR_SUB" -lt "$TARGET_SUB" ]; do
+              NEXT_SUB=$((CUR_SUB + 1))
+              URL="https://www.kernel.org/pub/linux/kernel/v5.x/incr/patch-5.10.${CUR_SUB}-${NEXT_SUB}.xz"
+              echo "Mengunduh & menerapkan patch-5.10.${CUR_SUB}-${NEXT_SUB}.xz..."
+              if curl -fSL "$URL" -o "/tmp/p_${CUR_SUB}_${NEXT_SUB}.xz"; then
+                xz -dc "/tmp/p_${CUR_SUB}_${NEXT_SUB}.xz" | patch -p1 --forward --batch || \
+                  echo "::warning::Beberapa hunk patch ${CUR_SUB}->${NEXT_SUB} dilewati/sudah ada."
+                rm -f "/tmp/p_${CUR_SUB}_${NEXT_SUB}.xz"
+                find . -name '*.rej' -o -name '*.orig' | head -n 20
+                find . -name '*.rej' -o -name '*.orig' -delete
+              else
+                echo "::warning::patch-5.10.${CUR_SUB}-${NEXT_SUB}.xz belum tersedia atau gagal diunduh, berhenti di 5.10.${CUR_SUB}."
+                break
+              fi
+              NEW_SUB=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}')
+              if [ "$NEW_SUB" -le "$CUR_SUB" ]; then
+                echo "::warning::SUBLEVEL tidak bertambah (tetap ${CUR_SUB}), menghentikan loop agar tidak macet."
+                break
+              fi
+              CUR_SUB="$NEW_SUB"
+            done
+          fi
+
+          # Bersihkan duplikasi fungsi backport umum jika sudah ada di base sebelum patch incremental
+          python3 - << 'PYEOF'
+          import pathlib, re
+
+          p = pathlib.Path("net/core/skbuff.c")
+          if p.exists():
+              src = p.read_text(encoding="utf-8")
+              pat = re.compile(
+                  r'\nint\s+__skb_unclone_keeptruesize\s*\([^)]*\)\s*\{.*?\n\}\n(?:EXPORT_SYMBOL(?:_GPL)?\(__skb_unclone_keeptruesize\);\n)?',
+                  flags=re.S
+              )
+              matches = list(pat.finditer(src))
+              if len(matches) > 1:
+                  print(f"Menemukan {len(matches)} definisi __skb_unclone_keeptruesize, menghapus duplikat...")
+                  for m in reversed(matches[1:]):
+                      src = src[:m.start()] + "\n" + src[m.end():]
+                  p.write_text(src, encoding="utf-8")
+                  print("OK: duplikasi __skb_unclone_keeptruesize dibersihkan.")
+          PYEOF
+
+          KERNEL_VER=$(make kernelversion)
+          echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
+          echo "Versi kernel setelah upstream: ${KERNEL_VER}"
+
+      - name: Download AOSP Clang 12.0.5 (r416183b) & GCC fallback
+        working-directory: ${{ github.workspace }}
+        run: |
+          mkdir -p clang
+          curl -fSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-r416183b.tar.gz" -o clang-r416183b.tar.gz
+          tar -xzf clang-r416183b.tar.gz -C clang
+          rm -f clang-r416183b.tar.gz
+
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          if ! ls clang/bin | grep -q "aarch64-linux-gnu"; then
+            git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-9.3 gcc
+            echo "$PWD/gcc/bin" >> "$GITHUB_PATH"
+            echo "CROSS_COMPILE_PREFIX=aarch64-linux-" >> "$GITHUB_ENV"
+          else
+            echo "CROSS_COMPILE_PREFIX=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          fi
+          clang/bin/clang --version | head -n 1
+
+      - name: Pasang KernelSU-Next (${{ inputs.ksu_ref }}) & SUSFS opsional
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          KSU_REF: ${{ inputs.ksu_ref }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+        run: |
+          if [ -d KernelSU-Next ] || [ -d KernelSU ]; then
+            echo "Info: folder KernelSU lama ditemukan di source tree, mengganti dengan ${KSU_REF}..."
+            rm -rf KernelSU-Next KernelSU drivers/kernelsu
+          fi
+
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${KSU_REF}/kernel/setup.sh" | bash -s "${KSU_REF}"
+
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            if [ ! -f include/linux/susfs.h ]; then
+              echo "Memasang susfs4ksu gki-android12-5.10..."
+              git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 ../susfs4ksu
+              cp -r ../susfs4ksu/kernel_patches/fs/* fs/
+              cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+              if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+                (cd KernelSU-Next 2>/dev/null || cd KernelSU) && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
+              fi
+              patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch || true
+            else
+              echo "SUSFS sudah tersedia di source tree."
+            fi
+          fi
+
+      - name: Pasang patch ADIOS & schedhorizon (jika tersedia di tree / patches/ lokal / URL)
+        if: ${{ inputs.enable_iosched_all || inputs.enable_schedhorizon }}
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          ENABLE_IO: ${{ inputs.enable_iosched_all }}
+          ADIOS_URL: ${{ inputs.adios_patch_url }}
+          ENABLE_SH: ${{ inputs.enable_schedhorizon }}
+          SH_URL: ${{ inputs.schedhorizon_patch_url }}
+        run: |
+          apply_patch_file() {
+            local pf="$1"
+            echo "Menerapkan patch: ${pf}"
+            patch -p1 --forward --batch < "$pf" || echo "::warning::Beberapa hunk patch ${pf} dilewati/sudah ada."
+            find . -name '*.rej' -o -name '*.orig' | head -n 20
+            find . -name '*.rej' -o -name '*.orig' -delete
+          }
+
+          if [ "$ENABLE_IO" = "true" ]; then
+            if grep -rqE 'config[[:space:]]+MQ_IOSCHED_ADIOS' block/Kconfig* 2>/dev/null; then
+              echo "OK: MQ_IOSCHED_ADIOS sudah tersedia di source tree."
+            elif ls ../repo_files/patches/adios/*.patch >/dev/null 2>&1; then
+              for p in ../repo_files/patches/adios/*.patch; do
+                apply_patch_file "$p"
+              done
+            elif [ -n "$ADIOS_URL" ]; then
+              curl -fSL "$ADIOS_URL" -o /tmp/adios.patch
+              apply_patch_file /tmp/adios.patch
+              rm -f /tmp/adios.patch
+            else
+              echo "::warning::ADIOS belum ada di block/Kconfig.iosched, tidak ada patches/adios/*.patch, dan adios_patch_url kosong (scheduler bawaan BFQ/mq-deadline/Kyber tetap diaktifkan)."
+            fi
+          fi
+
+          if [ "$ENABLE_SH" = "true" ]; then
+            if grep -rqE 'config[[:space:]]+CPU_FREQ_GOV_SCHEDHORIZON' drivers/cpufreq/Kconfig* 2>/dev/null; then
+              echo "OK: CPU_FREQ_GOV_SCHEDHORIZON sudah tersedia di source tree."
+            elif ls ../repo_files/patches/schedhorizon/*.patch >/dev/null 2>&1; then
+              for p in ../repo_files/patches/schedhorizon/*.patch; do
+                apply_patch_file "$p"
+              done
+            elif [ -n "$SH_URL" ]; then
+              curl -fSL "$SH_URL" -o /tmp/schedhorizon.patch
+              apply_patch_file /tmp/schedhorizon.patch
+              rm -f /tmp/schedhorizon.patch
+            else
+              echo "::warning::schedhorizon belum ada di drivers/cpufreq/Kconfig, tidak ada patches/schedhorizon/*.patch, dan schedhorizon_patch_url kosong (schedutil tetap aktif)."
+            fi
+          fi
+
+      - name: Terapkan mode SELinux (${{ inputs.selinux_mode }})
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          SELINUX_MODE: ${{ inputs.selinux_mode }}
+        run: |
+          if [ "$SELINUX_MODE" = "permissive" ]; then
+            python3 - << 'PYEOF'
+          import pathlib, re, sys
+
+          p = pathlib.Path("security/selinux/hooks.c")
+          if not p.exists():
+              print("security/selinux/hooks.c tidak ditemukan!", file=sys.stderr)
+              sys.exit(1)
+
+          src = p.read_text(encoding="utf-8")
+          changed = False
+
+          # Paksa default selinux_enforcing_boot = 0 jika masih menggunakan variabel boot
+          if re.search(r'\bstatic\s+int\s+selinux_enforcing_boot\s*=\s*1\s*;', src):
+              src = re.sub(r'(\bstatic\s+int\s+selinux_enforcing_boot\s*=\s*)1(\s*;)', r'\g<1>0\2', src, count=1)
+              changed = True
+
+          # Pada Android GKI 5.10, set selinux_state.enforcing = false/0 saat selinux_init()
+          if re.search(r'enforcing_set\s*\(\s*&selinux_state\s*,\s*selinux_enforcing_boot\s*\)\s*;', src):
+              src = re.sub(
+                  r'enforcing_set\s*\(\s*&selinux_state\s*,\s*selinux_enforcing_boot\s*\)\s*;',
+                  'enforcing_set(&selinux_state, false); /* springs: permissive mode */',
+                  src,
+                  count=1
+              )
+              changed = True
+          elif re.search(r'selinux_state\.enforcing\s*=\s*true\s*;', src):
+              src = re.sub(
+                  r'selinux_state\.enforcing\s*=\s*true\s*;',
+                  'selinux_state.enforcing = false; /* springs: permissive mode */',
+                  src,
+                  count=1
+              )
+              changed = True
+
+          if not changed:
+              print("::warning::Pola default enforcing di hooks.c tidak cocok, cek selinux_state manual.")
+          else:
+              p.write_text(src, encoding="utf-8")
+              print("OK: Mode SELinux disetel ke PERMISSIVE (selinux/hooks.c).")
+          PYEOF
+          else
+            echo "OK: Mode SELinux tetap ENFORCING (default aman harian)."
+          fi
+
+      - name: Atur gki_defconfig (springs gki 5.10)
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          LOCALVER: ${{ inputs.local_version }}
+          SELINUX_MODE: ${{ inputs.selinux_mode }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ENABLE_TWEAKS: ${{ inputs.enable_daily_tweaks }}
+          ENABLE_IO: ${{ inputs.enable_iosched_all }}
+          ENABLE_SH: ${{ inputs.enable_schedhorizon }}
+        run: |
+          DEFCONFIG="arch/arm64/configs/gki_defconfig"
+
+          set_cfg() {
+            local key="$1"
+            local val="$2"
+            if grep -q "^${key}=" "$DEFCONFIG"; then
+              sed -i "s|^${key}=.*|${key}=${val}|" "$DEFCONFIG"
+            elif grep -q "^# ${key} is not set" "$DEFCONFIG"; then
+              sed -i "s|^# ${key} is not set|${key}=${val}|" "$DEFCONFIG"
+            else
+              echo "${key}=${val}" >> "$DEFCONFIG"
+            fi
+          }
+
+          disable_cfg() {
+            local key="$1"
+            sed -i "/^${key}=/d" "$DEFCONFIG"
+            if ! grep -q "^# ${key} is not set" "$DEFCONFIG"; then
+              echo "# ${key} is not set" >> "$DEFCONFIG"
+            fi
+          }
+
+          # Branding & vermagic hygiene
+          set_cfg CONFIG_LOCALVERSION "\"${LOCALVER}\""
+          disable_cfg CONFIG_LOCALVERSION_AUTO
+          disable_cfg CONFIG_MODULE_SCMVERSION
+
+          # KernelSU-Next
+          set_cfg CONFIG_KSU y
+          if [ "$ENABLE_SUSFS" = "true" ] && [ -f include/linux/susfs.h ]; then
+            set_cfg CONFIG_KSU_SUSFS y
+            set_cfg CONFIG_KSU_SUSFS_SUS_PATH y
+            set_cfg CONFIG_KSU_SUSFS_SUS_MOUNT y
+            set_cfg CONFIG_KSU_SUSFS_SUS_KSTAT y
+            set_cfg CONFIG_KSU_SUSFS_SUS_OVERLAYFS y
+            set_cfg CONFIG_KSU_SUSFS_TRY_UMOUNT y
+            set_cfg CONFIG_KSU_SUSFS_SPOOF_UNAME y
+            set_cfg CONFIG_KSU_SUSFS_ENABLE_LOG y
+            set_cfg CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG y
+            set_cfg CONFIG_KSU_SUSFS_OPEN_REDIRECT y
+          fi
+
+          # SELinux config
+          set_cfg CONFIG_SECURITY_SELINUX y
+          set_cfg CONFIG_SECURITY_SELINUX_DEVELOP y
+          if [ "$SELINUX_MODE" = "permissive" ]; then
+            disable_cfg CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE
+            set_cfg CONFIG_SECURITY_SELINUX_BOOTPARAM y
+          fi
+
+          # Tweak harian aman (KMI-safe)
+          if [ "$ENABLE_TWEAKS" = "true" ]; then
+            disable_cfg CONFIG_LTO_CLANG_FULL
+            set_cfg CONFIG_LTO_CLANG_THIN y
+            disable_cfg CONFIG_CC_OPTIMIZE_FOR_SIZE
+            set_cfg CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE y
+            set_cfg CONFIG_PREEMPT y
+            disable_cfg CONFIG_HZ_250
+            set_cfg CONFIG_HZ_300 y
+            set_cfg CONFIG_UCLAMP_TASK y
+            disable_cfg CONFIG_SCHED_DEBUG
+            disable_cfg CONFIG_KSM
+            set_cfg CONFIG_F2FS_FS_COMPRESSION y
+            set_cfg CONFIG_F2FS_FS_LZ4 y
+            set_cfg CONFIG_ZRAM y
+            set_cfg CONFIG_CRYPTO_LZ4 y
+            set_cfg CONFIG_CRYPTO_ZSTD y
+            set_cfg CONFIG_ZRAM_DEF_COMP_LZ4 y
+
+            # Network congestion control (pakai BBR3 jika ada di tree, else BBR)
+            set_cfg CONFIG_TCP_CONG_ADVANCED y
+            if grep -rqE 'config[[:space:]]+TCP_CONG_BBR3' net/ipv4/Kconfig* 2>/dev/null; then
+              set_cfg CONFIG_TCP_CONG_BBR3 y
+              set_cfg CONFIG_DEFAULT_BBR3 y
+              disable_cfg CONFIG_DEFAULT_CUBIC
+              set_cfg CONFIG_DEFAULT_TCP_CONG "\"bbr3\""
+            else
+              set_cfg CONFIG_TCP_CONG_BBR y
+              set_cfg CONFIG_DEFAULT_BBR y
+              disable_cfg CONFIG_DEFAULT_CUBIC
+              set_cfg CONFIG_DEFAULT_TCP_CONG "\"bbr\""
+            fi
+            if grep -rqE 'config[[:space:]]+NET_SCH_CAKE' net/sched/Kconfig* 2>/dev/null; then
+              set_cfg CONFIG_NET_SCH_CAKE y
+              set_cfg CONFIG_NET_SCH_DEFAULT y
+              set_cfg CONFIG_DEFAULT_CAKE y
+              set_cfg CONFIG_DEFAULT_NET_SCH "\"cake\""
+            else
+              set_cfg CONFIG_NET_SCH_FQ_CODEL y
+            fi
+          fi
+
+          # I/O Schedulers
+          if [ "$ENABLE_IO" = "true" ]; then
+            set_cfg CONFIG_IOSCHED_BFQ y
+            set_cfg CONFIG_MQ_IOSCHED_DEADLINE y
+            set_cfg CONFIG_MQ_IOSCHED_KYBER y
+            if grep -rqE 'config[[:space:]]+MQ_IOSCHED_ADIOS' block/Kconfig* 2>/dev/null; then
+              set_cfg CONFIG_MQ_IOSCHED_ADIOS y
+            fi
+          fi
+
+          # CPU Governors (schedutil tetap default boot harian)
+          set_cfg CONFIG_CPU_FREQ_GOV_SCHEDUTIL y
+          set_cfg CONFIG_CPU_FREQ_GOV_PERFORMANCE y
+          if [ "$ENABLE_SH" = "true" ] && grep -rqE 'config[[:space:]]+CPU_FREQ_GOV_SCHEDHORIZON' drivers/cpufreq/Kconfig* 2>/dev/null; then
+            set_cfg CONFIG_CPU_FREQ_GOV_SCHEDHORIZON y
+          fi
+
+          if [ -f "./common/build.config.gki" ]; then
+            sed -i 's/check_defconfig//' ./common/build.config.gki || true
+          fi
+          sed -i 's/-dirty//g' scripts/setlocalversion || true
+          touch .scmversion
+
+      - name: Compile kernel (ThinLTO + KBUILD_MODPOST_WARN=1)
+        working-directory: ${{ github.workspace }}/ksrc
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 8G
+          KBUILD_MODPOST_WARN: "1"
+        run: |
+          ccache -z || true
+          BUILD_FLAGS="-j$(nproc --all) ARCH=arm64 LLVM=1 LLVM_IAS=1 O=out CROSS_COMPILE=${CROSS_COMPILE_PREFIX} CC=clang KBUILD_MODPOST_WARN=1"
+          make $BUILD_FLAGS gki_defconfig
+          make $BUILD_FLAGS olddefconfig
+
+          echo "=== Verifikasi config akhir (out/.config) ==="
+          grep -E "^CONFIG_(LOCALVERSION|HZ_300|LTO_CLANG_THIN|CC_OPTIMIZE_FOR_PERFORMANCE|F2FS_FS_COMPRESSION|F2FS_FS_LZ4|IOSCHED_BFQ|MQ_IOSCHED_ADIOS|MQ_IOSCHED_DEADLINE|MQ_IOSCHED_KYBER|CPU_FREQ_GOV_SCHEDHORIZON|CPU_FREQ_GOV_SCHEDUTIL|DEFAULT_TCP_CONG|DEFAULT_NET_SCH|KSU|SECURITY_SELINUX)" out/.config || true
+
+          grep -q "^CONFIG_MQ_IOSCHED_ADIOS=y" out/.config && echo "ADIOS_ACTIVE=true" >> "$GITHUB_ENV" || echo "ADIOS_ACTIVE=false" >> "$GITHUB_ENV"
+          grep -q "^CONFIG_CPU_FREQ_GOV_SCHEDHORIZON=y" out/.config && echo "SH_ACTIVE=true" >> "$GITHUB_ENV" || echo "SH_ACTIVE=false" >> "$GITHUB_ENV"
+          grep -q "^CONFIG_KSU_SUSFS=y" out/.config && echo "SUSFS_ACTIVE=true" >> "$GITHUB_ENV" || echo "SUSFS_ACTIVE=false" >> "$GITHUB_ENV"
+
+          make $BUILD_FLAGS Image modules
+          ccache -s || true
+
+      - name: Kemas ke AnyKernel3 ZIP
+        working-directory: ${{ github.workspace }}
+        env:
+          SELINUX_MODE: ${{ inputs.selinux_mode }}
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+
+          IMAGE_PATH="ksrc/out/arch/arm64/boot/Image"
+          if [ ! -f "$IMAGE_PATH" ]; then
+            echo "File Image tidak ditemukan di $IMAGE_PATH!"
+            exit 1
+          fi
+          cp "$IMAGE_PATH" AnyKernel3/Image
+
+          MODE_LABEL="ENFORCING"
+          if [ "$SELINUX_MODE" = "permissive" ]; then
+            MODE_LABEL="PERMISSIVE"
+          fi
+
+          FEATURES="KSUN"
+          if [ "${SUSFS_ACTIVE:-false}" = "true" ]; then
+            FEATURES="${FEATURES} + SUSFS"
+          fi
+          if [ "${ADIOS_ACTIVE:-false}" = "true" ]; then
+            FEATURES="${FEATURES} + ADIOS"
+          fi
+          if [ "${SH_ACTIVE:-false}" = "true" ]; then
+            FEATURES="${FEATURES} + schedhorizon"
+          fi
+          FEATURES="${FEATURES} | ${MODE_LABEL}"
+
+          sed -i "s/kernel.string=.*/kernel.string=springs gki 5.10 (${FEATURES}) by @irfaansigma/" AnyKernel3/anykernel.sh
+          sed -i 's/do.devicecheck=.*/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.modules=.*/do.modules=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.systemless=.*/do.systemless=0/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanup=.*/do.cleanup=1/' AnyKernel3/anykernel.sh
+          sed -i 's/do.cleanuponabort=.*/do.cleanuponabort=0/' AnyKernel3/anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=/' AnyKernel3/anykernel.sh
+          sed -i 's/^BLOCK=.*/BLOCK=auto;/' AnyKernel3/anykernel.sh
+          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' AnyKernel3/anykernel.sh
+
+          CLEAN_VER="${KERNEL_VER:-5.10}"
+          CLEAN_NAME="${{ inputs.local_version }}"
+          ZIP_NAME="AnyKernel3-springs-gki-${CLEAN_VER}${CLEAN_NAME}-${SELINUX_MODE}.zip"
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" ./*
+          cd ..
+          ls -lh "${ZIP_NAME}"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload artifact AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: springs-gki-5.10-${{ inputs.selinux_mode }}
+          path: ${{ github.workspace }}/${{ env.ZIP_NAME }}
+          retention-days: 14
