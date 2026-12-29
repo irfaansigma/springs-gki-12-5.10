@@ -242,6 +242,36 @@ jobs:
                   print("OK: scripts/extract-cert.c diselaraskan dengan scripts/ssl-common.h.")
           PYEOF
 
+          # Perbaiki mismatch 3-arg vs 4-arg ovl_dir_read_merged() di fs/overlayfs/readdir.c setelah patch upstream
+          python3 - << 'PYEOF'
+          import pathlib, re
+
+          p_ovl = pathlib.Path("fs/overlayfs/readdir.c")
+          if p_ovl.exists():
+              src = p_ovl.read_text(encoding="utf-8")
+              m_decl = re.search(r'static\s+int\s+ovl_dir_read_merged\s*\(([^)]*)\)', src, flags=re.S)
+              if m_decl:
+                  params = [x.strip() for x in m_decl.group(1).split(",") if x.strip()]
+                  print(f"ovl_dir_read_merged params ({len(params)}): {params}")
+                  if len(params) == 4:
+                      def fix_call(m):
+                          full = m.group(0)
+                          args = m.group(1)
+                          # Sudah 4 arg? Biarkan.
+                          if len([a for a in args.split(",") if a.strip()]) >= 4:
+                              return full
+                          # Gunakan NULL (pointer) atau 0 (non-pointer) agar tidak pernah mereferensikan variabel dari fungsi lain
+                          fourth = "NULL" if "*" in params[3] else "0"
+                          print(f"Memperbaiki panggilan ovl_dir_read_merged({args}) -> tambah arg '{fourth}'")
+                          return f"ovl_dir_read_merged({args}, {fourth})"
+
+                      new_src, n = re.subn(r'ovl_dir_read_merged\s*\(([^;()]*)\)', fix_call, src)
+                      # Jangan sentuh baris deklarasi fungsi itu sendiri
+                      if n > 0:
+                          p_ovl.write_text(new_src, encoding="utf-8")
+                          print("OK: fs/overlayfs/readdir.c disesuaikan ke 4 argumen.")
+          PYEOF
+
           KERNEL_VER=$(make kernelversion)
           echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
           echo "Versi kernel setelah upstream: ${KERNEL_VER}"
