@@ -185,6 +185,9 @@ jobs:
                   print("OK: duplikasi __skb_unclone_keeptruesize dibersihkan.")
           PYEOF
 
+          # Kembalikan host tool OpenSSL ke versi bersih bawaan repo agar tidak bentrok dengan ssl-common.h (OpenSSL 3.0)
+          git checkout -- scripts/extract-cert.c scripts/ssl-common.h scripts/sign-file.c 2>/dev/null || true
+
           KERNEL_VER=$(make kernelversion)
           echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
           echo "Versi kernel setelah upstream: ${KERNEL_VER}"
