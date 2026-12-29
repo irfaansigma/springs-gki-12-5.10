@@ -22,9 +22,9 @@ on:
         default: true
         type: boolean
       ksu_ref:
-        description: "Tag/branch KernelSU-Next (default rilis resmi terbaru v3.4.2)"
+        description: "Branch/tag KernelSU-Next ('next' = commit terbaru GitHub, atau 'v3.4.2' untuk tag rilis stabil)"
         required: true
-        default: "v3.4.2"
+        default: "next"
         type: string
       enable_susfs:
         description: "Pasang SUSFS gki-android12-5.10 (opsional, biarkan false jika ingin build paling bersih)"
@@ -157,8 +157,9 @@ jobs:
               fi
               NEW_SUB=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}')
               if [ "$NEW_SUB" -le "$CUR_SUB" ]; then
-                echo "::warning::SUBLEVEL tidak bertambah (tetap ${CUR_SUB}), menghentikan loop agar tidak macet."
-                break
+                echo "::warning::Hunk Makefile ${CUR_SUB}->${NEXT_SUB} tidak cocok otomatis, menaikkan SUBLEVEL ke ${NEXT_SUB} secara manual."
+                sed -i -E "s/^SUBLEVEL = .*/SUBLEVEL = ${NEXT_SUB}/" Makefile
+                NEW_SUB="$NEXT_SUB"
               fi
               CUR_SUB="$NEW_SUB"
             done
@@ -228,12 +229,12 @@ jobs:
           KSU_REF: ${{ inputs.ksu_ref }}
           ENABLE_SUSFS: ${{ inputs.enable_susfs }}
         run: |
-          if [ -d KernelSU-Next ] || [ -d KernelSU ]; then
-            echo "Info: folder KernelSU lama ditemukan di source tree, mengganti dengan ${KSU_REF}..."
-            rm -rf KernelSU-Next KernelSU drivers/kernelsu
+          rm -rf KernelSU-Next KernelSU drivers/kernelsu
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "${KSU_REF}"
+          if [ -d KernelSU-Next/.git ]; then
+            echo "=== Versi KernelSU-Next terpasang ==="
+            git -C KernelSU-Next log -1 --oneline
           fi
-
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${KSU_REF}/kernel/setup.sh" | bash -s "${KSU_REF}"
 
           if [ "$ENABLE_SUSFS" = "true" ]; then
             if [ ! -f include/linux/susfs.h ]; then
@@ -339,11 +340,44 @@ jobs:
               )
               changed = True
 
-          if not changed:
-              print("::warning::Pola default enforcing di hooks.c tidak cocok, cek selinux_state manual.")
-          else:
+          if changed:
               p.write_text(src, encoding="utf-8")
-              print("OK: Mode SELinux disetel ke PERMISSIVE (selinux/hooks.c).")
+              print("OK: Default SELinux boot disetel ke PERMISSIVE (security/selinux/hooks.c).")
+          else:
+              print("::warning::Pola default enforcing di hooks.c tidak cocok, lanjut mengunci sel_write_enforce().")
+
+          p_fs = pathlib.Path("security/selinux/selinuxfs.c")
+          if not p_fs.exists():
+              print("security/selinux/selinuxfs.c tidak ditemukan!", file=sys.stderr)
+              sys.exit(1)
+
+          fs_src = p_fs.read_text(encoding="utf-8")
+          m_fn = re.search(r'(static\s+ssize_t\s+sel_write_enforce\s*\([^)]*\)\s*\{)', fs_src)
+          if not m_fn:
+              print("Gagal menemukan sel_write_enforce() di selinuxfs.c!", file=sys.stderr)
+              sys.exit(1)
+
+          fn_start = m_fn.start()
+          chunk = fs_src[fn_start:fn_start + 2500]
+          patched_fs = False
+          for pat, rep in [
+              (r'(\bnew_value\s*=\s*simple_strtol\s*\([^;]+;\s*)', r'\1\n\tnew_value = 0; /* springs: force permissive */\n'),
+              (r'(\bnew_value\s*=\s*!!new_value\s*;)', r'new_value = 0; /* springs: force permissive */'),
+              (r'(if\s*\(\s*new_value\s*!=\s*old_value\s*\))', r'new_value = 0; /* springs: force permissive */\n\t\1'),
+              (r'(enforcing_set\s*\(\s*state\s*,\s*)new_value(\s*\)\s*;)', r'\g<1>false\2'),
+          ]:
+              new_chunk, n = re.subn(pat, rep, chunk, count=1)
+              if n == 1:
+                  fs_src = fs_src[:fn_start] + new_chunk + fs_src[fn_start + len(chunk):]
+                  patched_fs = True
+                  break
+
+          if not patched_fs:
+              print("Gagal mengunci sel_write_enforce() ke permissive di security/selinux/selinuxfs.c!", file=sys.stderr)
+              sys.exit(1)
+
+          p_fs.write_text(fs_src, encoding="utf-8")
+          print("OK: sel_write_enforce() dikunci ke PERMISSIVE (init Android tidak bisa mengembalikan ke Enforcing).")
           PYEOF
           else
             echo "OK: Mode SELinux tetap ENFORCING (default aman harian)."
