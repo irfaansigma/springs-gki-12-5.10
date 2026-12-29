@@ -17,9 +17,9 @@ on:
           - enforcing
           - permissive
       upstream_to_276:
-        description: "Upstream otomatis ke Linux 5.10.276 via patch incremental resmi kernel.org"
+        description: "Upstream paksa via patch kernel.org (MATIKAN agar tidak memunculkan hunk rusak/setengah-terpasang di source tree)"
         required: true
-        default: true
+        default: false
         type: boolean
       ksu_ref:
         description: "Branch/tag KernelSU-Next ('next' = commit terbaru GitHub, atau 'v3.4.2' untuk tag rilis stabil)"
