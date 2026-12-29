@@ -185,22 +185,6 @@ jobs:
                   print("OK: duplikasi __skb_unclone_keeptruesize dibersihkan.")
           PYEOF
 
-          # Pastikan ksu_susfs_symbol_hide terdeklarasi jika scripts/kallsyms.c memakainya
-          python3 - << 'PYEOF'
-          import pathlib, re
-
-          pk = pathlib.Path("scripts/kallsyms.c")
-          if pk.exists():
-              ks = pk.read_text(encoding="utf-8")
-              if "ksu_susfs_symbol_hide" in ks and not re.search(r'\bint\s+ksu_susfs_symbol_hide\b', ks):
-                  m_inc = list(re.finditer(r'^#include\s+[<"].+[>"]\s*$', ks, flags=re.M))
-                  if m_inc:
-                      pos = m_inc[-1].end()
-                      ks = ks[:pos] + "\nstatic int ksu_susfs_symbol_hide = 0;\n" + ks[pos:]
-                      pk.write_text(ks, encoding="utf-8")
-                      print("OK: Menambahkan deklarasi static int ksu_susfs_symbol_hide = 0; di scripts/kallsyms.c")
-          PYEOF
-
           KERNEL_VER=$(make kernelversion)
           echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
           echo "Versi kernel setelah upstream: ${KERNEL_VER}"
@@ -526,6 +510,39 @@ jobs:
           grep -q "^CONFIG_MQ_IOSCHED_ADIOS=y" out/.config && echo "ADIOS_ACTIVE=true" >> "$GITHUB_ENV" || echo "ADIOS_ACTIVE=false" >> "$GITHUB_ENV"
           grep -q "^CONFIG_CPU_FREQ_GOV_SCHEDHORIZON=y" out/.config && echo "SH_ACTIVE=true" >> "$GITHUB_ENV" || echo "SH_ACTIVE=false" >> "$GITHUB_ENV"
           grep -q "^CONFIG_KSU_SUSFS=y" out/.config && echo "SUSFS_ACTIVE=true" >> "$GITHUB_ENV" || echo "SUSFS_ACTIVE=false" >> "$GITHUB_ENV"
+
+          # Guard final: pastikan ksu_susfs_symbol_hide terdeklarasi di level global scripts/kallsyms.c
+          python3 - << 'PYEOF'
+          import pathlib, re
+
+          pk = pathlib.Path("scripts/kallsyms.c")
+          if pk.exists():
+              ks = pk.read_text(encoding="utf-8")
+              if "ksu_susfs_symbol_hide" in ks:
+                  print("=== Baris ksu_susfs_symbol_hide di scripts/kallsyms.c (sebelum fix) ===")
+                  for i, line in enumerate(ks.splitlines(), 1):
+                      if "ksu_susfs_symbol_hide" in line:
+                          print(f"  {i}: {line}")
+                  # Cek apakah ada deklarasi top-level yang tidak berada di dalam blok #ifdef
+                  if not re.search(r'^(?:static\s+)?int\s+ksu_susfs_symbol_hide\s*=\s*\d+\s*;', ks, flags=re.M):
+                      m_std = re.search(r'^#include\s+<stdlib\.h>\s*$', ks, flags=re.M)
+                      if m_std:
+                          pos = m_std.end()
+                          ks = ks[:pos] + "\nstatic int ksu_susfs_symbol_hide = 0;\n" + ks[pos:]
+                      else:
+                          ks = "static int ksu_susfs_symbol_hide = 0;\n" + ks
+                      pk.write_text(ks, encoding="utf-8")
+                      print("OK: Menambahkan static int ksu_susfs_symbol_hide = 0; tanpa syarat di scripts/kallsyms.c")
+                  else:
+                      # Tetap pastikan tidak tertutup #ifdef dengan menambahkan forward tentative definition jika perlu
+                      if re.search(r'#if[^\n]*\n[^\n]*ksu_susfs_symbol_hide', ks):
+                          m_std = re.search(r'^#include\s+<stdlib\.h>\s*$', ks, flags=re.M)
+                          if m_std:
+                              pos = m_std.end()
+                              ks = ks[:pos] + "\nstatic int ksu_susfs_symbol_hide;\n" + ks[pos:]
+                              pk.write_text(ks, encoding="utf-8")
+                              print("OK: Menambahkan deklarasi tentative static int ksu_susfs_symbol_hide; di top-level.")
+          PYEOF
 
           make $BUILD_FLAGS Image modules
           ccache -s || true
