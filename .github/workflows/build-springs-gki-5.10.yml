@@ -185,8 +185,43 @@ jobs:
                   print("OK: duplikasi __skb_unclone_keeptruesize dibersihkan.")
           PYEOF
 
-          # Kembalikan host tool OpenSSL ke versi bersih bawaan repo agar tidak bentrok dengan ssl-common.h (OpenSSL 3.0)
-          git checkout -- scripts/extract-cert.c scripts/ssl-common.h scripts/sign-file.c 2>/dev/null || true
+          # Perbaiki konflik signature drain_openssl_errors / ERR / ENGINE_* di scripts/extract-cert.c vs scripts/ssl-common.h
+          python3 - << 'PYEOF'
+          import pathlib, re
+
+          ec = pathlib.Path("scripts/extract-cert.c")
+          sc = pathlib.Path("scripts/ssl-common.h")
+          if ec.exists() and sc.exists():
+              s = ec.read_text(encoding="utf-8")
+              h = sc.read_text(encoding="utf-8")
+              if '"ssl-common.h"' in s and "drain_openssl_errors(int" in h:
+                  # 1. Hapus definisi duplikat static void drain_openssl_errors(void) { ... }
+                  s = re.sub(
+                      r'\nstatic\s+void\s+drain_openssl_errors\s*\(\s*void\s*\)\s*\{[^}]*\n\}\n',
+                      '\n',
+                      s,
+                      flags=re.S
+                  )
+                  # 2. Hapus duplikat macro #define ERR(...) yang sudah ada di ssl-common.h
+                  if "#define ERR(" in h:
+                      s = re.sub(
+                          r'\n#define\s+ERR\(cond,\s*fmt,\s*\.\.\.\).*?\n(?:\s*[^\n]*\\\n)*[^\n]*\n',
+                          '\n',
+                          s
+                      )
+                  # 3. Sesuaikan pemanggilan drain_openssl_errors() -> drain_openssl_errors(__LINE__, 1)
+                  s = re.sub(r'drain_openssl_errors\s*\(\s*\)\s*;', 'drain_openssl_errors(__LINE__, 1);', s)
+                  # 4. Tambahkan #include <openssl/engine.h> jika ENGINE_* dipakai tanpa include
+                  if "ENGINE_by_id" in s and "<openssl/engine.h>" not in s:
+                      s = re.sub(
+                          r'(#include\s+"ssl-common\.h"\s*\n)',
+                          r'\1#include <openssl/engine.h>\n',
+                          s,
+                          count=1
+                      )
+                  ec.write_text(s, encoding="utf-8")
+                  print("OK: scripts/extract-cert.c diselaraskan dengan scripts/ssl-common.h.")
+          PYEOF
 
           KERNEL_VER=$(make kernelversion)
           echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
