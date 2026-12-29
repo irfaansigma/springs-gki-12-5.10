@@ -195,20 +195,38 @@ jobs:
               s = ec.read_text(encoding="utf-8")
               h = sc.read_text(encoding="utf-8")
               if '"ssl-common.h"' in s and "drain_openssl_errors(int" in h:
-                  # 1. Hapus definisi duplikat static void drain_openssl_errors(void) { ... }
-                  s = re.sub(
-                      r'\nstatic\s+void\s+drain_openssl_errors\s*\(\s*void\s*\)\s*\{[^}]*\n\}\n',
-                      '\n',
-                      s,
-                      flags=re.S
-                  )
-                  # 2. Hapus duplikat macro #define ERR(...) yang sudah ada di ssl-common.h
+                  # 1. Hapus definisi duplikat static void drain_openssl_errors(void) { ... } dengan brace-counter
+                  m = re.search(r'static\s+void\s+drain_openssl_errors\s*\(\s*void\s*\)\s*\{', s)
+                  if m:
+                      depth = 0
+                      end = m.end() - 1
+                      while end < len(s):
+                          if s[end] == '{':
+                              depth += 1
+                          elif s[end] == '}':
+                              depth -= 1
+                              if depth == 0:
+                                  end += 1
+                                  break
+                          end += 1
+                      s = s[:m.start()] + "\n" + s[end:]
+                      print("OK: Definisi duplikat drain_openssl_errors(void) dihapus.")
+                  # 2. Hapus duplikat macro #define ERR(...) multi-baris yang sudah ada di ssl-common.h
                   if "#define ERR(" in h:
-                      s = re.sub(
-                          r'\n#define\s+ERR\(cond,\s*fmt,\s*\.\.\.\).*?\n(?:\s*[^\n]*\\\n)*[^\n]*\n',
-                          '\n',
-                          s
-                      )
+                      lines = s.splitlines(keepends=True)
+                      out = []
+                      skipping = False
+                      for ln in lines:
+                          if not skipping and re.match(r'^#define\s+ERR\s*\(', ln):
+                              skipping = ln.rstrip("\r\n").endswith("\\")
+                              continue
+                          if skipping:
+                              if not ln.rstrip("\r\n").endswith("\\"):
+                                  skipping = False
+                              continue
+                          out.append(ln)
+                      s = "".join(out)
+                      print("OK: Duplikat macro #define ERR(...) dibersihkan.")
                   # 3. Sesuaikan pemanggilan drain_openssl_errors() -> drain_openssl_errors(__LINE__, 1)
                   s = re.sub(r'drain_openssl_errors\s*\(\s*\)\s*;', 'drain_openssl_errors(__LINE__, 1);', s)
                   # 4. Tambahkan #include <openssl/engine.h> jika ENGINE_* dipakai tanpa include
@@ -219,6 +237,7 @@ jobs:
                           s,
                           count=1
                       )
+                  assert "drain_openssl_errors(void)" not in s, "Masih ada drain_openssl_errors(void) di extract-cert.c!"
                   ec.write_text(s, encoding="utf-8")
                   print("OK: scripts/extract-cert.c diselaraskan dengan scripts/ssl-common.h.")
           PYEOF
