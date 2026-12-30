@@ -17,13 +17,18 @@ on:
           - enforcing
           - permissive
       upstream_to_276:
-        description: "Upstream otomatis ke Linux 5.10.276 via patch incremental resmi kernel.org"
+        description: "Upstream paksa via patch kernel.org (MATIKAN agar tidak memunculkan hunk rusak/setengah-terpasang di source tree)"
+        required: true
+        default: false
+        type: boolean
+      enable_ksu:
+        description: "Aktifkan KernelSU-Next (pilih false untuk build VANILLA murni tanpa root/KSUN/SUSFS)"
         required: true
         default: true
         type: boolean
       ksu_ref:
-        description: "Branch/tag KernelSU-Next ('next' = commit terbaru GitHub, atau 'v3.4.2' untuk tag rilis stabil)"
-        required: true
+        description: "Branch/tag KernelSU-Next ('next' = commit terbaru GitHub, atau 'v3.4.2' untuk tag rilis stabil; diabaikan jika vanilla)"
+        required: false
         default: "next"
         type: string
       enable_susfs:
@@ -260,17 +265,8 @@ jobs:
                           # Sudah 4 arg? Biarkan.
                           if len([a for a in args.split(",") if a.strip()]) >= 4:
                               return full
-                          # Cari argumen ke-4 yang cocok berdasarkan konteks fungsi pemanggil
-                          ctx = src[max(0, m.start() - 1200):m.start()]
-                          if "user_file" in params[3] or "file" in params[3]:
-                              if re.search(r'\buser_file\b', ctx):
-                                  fourth = "user_file"
-                              elif re.search(r'\bstruct\s+file\s*\*\s*file\b', ctx):
-                                  fourth = "file"
-                              else:
-                                  fourth = "NULL"
-                          else:
-                              fourth = "NULL" if "*" in params[3] else "0"
+                          # Gunakan NULL (pointer) atau 0 (non-pointer) agar tidak pernah mereferensikan variabel dari fungsi lain
+                          fourth = "NULL" if "*" in params[3] else "0"
                           print(f"Memperbaiki panggilan ovl_dir_read_merged({args}) -> tambah arg '{fourth}'")
                           return f"ovl_dir_read_merged({args}, {fourth})"
 
@@ -303,13 +299,21 @@ jobs:
           fi
           clang/bin/clang --version | head -n 1
 
-      - name: Pasang KernelSU-Next (${{ inputs.ksu_ref }}) & SUSFS opsional
+      - name: Pasang KernelSU-Next (${{ inputs.ksu_ref }}) / mode Vanilla
         working-directory: ${{ github.workspace }}/ksrc
         env:
+          ENABLE_KSU: ${{ inputs.enable_ksu }}
           KSU_REF: ${{ inputs.ksu_ref }}
           ENABLE_SUSFS: ${{ inputs.enable_susfs }}
         run: |
           rm -rf KernelSU-Next KernelSU drivers/kernelsu
+          if [ "$ENABLE_KSU" != "true" ]; then
+            echo "OK: Mode VANILLA dipilih — melewati KernelSU-Next & SUSFS."
+            sed -i '/drivers\/kernelsu\/Kconfig/d' drivers/Kconfig || true
+            sed -i '/kernelsu/d' drivers/Makefile || true
+            exit 0
+          fi
+
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "${KSU_REF}"
           if [ -d KernelSU-Next/.git ]; then
             echo "=== Versi KernelSU-Next terpasang ==="
@@ -468,6 +472,7 @@ jobs:
         env:
           LOCALVER: ${{ inputs.local_version }}
           SELINUX_MODE: ${{ inputs.selinux_mode }}
+          ENABLE_KSU: ${{ inputs.enable_ksu }}
           ENABLE_SUSFS: ${{ inputs.enable_susfs }}
           ENABLE_TWEAKS: ${{ inputs.enable_daily_tweaks }}
           ENABLE_IO: ${{ inputs.enable_iosched_all }}
@@ -500,9 +505,14 @@ jobs:
           disable_cfg CONFIG_LOCALVERSION_AUTO
           disable_cfg CONFIG_MODULE_SCMVERSION
 
-          # KernelSU-Next
-          set_cfg CONFIG_KSU y
-          if [ "$ENABLE_SUSFS" = "true" ] && [ -f include/linux/susfs.h ]; then
+          # KernelSU-Next / Vanilla
+          if [ "$ENABLE_KSU" = "true" ]; then
+            set_cfg CONFIG_KSU y
+          else
+            disable_cfg CONFIG_KSU
+            disable_cfg CONFIG_KSU_SUSFS
+          fi
+          if [ "$ENABLE_KSU" = "true" ] && [ "$ENABLE_SUSFS" = "true" ] && [ -f include/linux/susfs.h ]; then
             set_cfg CONFIG_KSU_SUSFS y
             set_cfg CONFIG_KSU_SUSFS_SUS_PATH y
             set_cfg CONFIG_KSU_SUSFS_SUS_MOUNT y
@@ -605,6 +615,7 @@ jobs:
 
           grep -q "^CONFIG_MQ_IOSCHED_ADIOS=y" out/.config && echo "ADIOS_ACTIVE=true" >> "$GITHUB_ENV" || echo "ADIOS_ACTIVE=false" >> "$GITHUB_ENV"
           grep -q "^CONFIG_CPU_FREQ_GOV_SCHEDHORIZON=y" out/.config && echo "SH_ACTIVE=true" >> "$GITHUB_ENV" || echo "SH_ACTIVE=false" >> "$GITHUB_ENV"
+          grep -q "^CONFIG_KSU=y" out/.config && echo "KSU_ACTIVE=true" >> "$GITHUB_ENV" || echo "KSU_ACTIVE=false" >> "$GITHUB_ENV"
           grep -q "^CONFIG_KSU_SUSFS=y" out/.config && echo "SUSFS_ACTIVE=true" >> "$GITHUB_ENV" || echo "SUSFS_ACTIVE=false" >> "$GITHUB_ENV"
 
           # Guard final: pastikan ksu_susfs_symbol_hide terdeklarasi di level global scripts/kallsyms.c
@@ -663,9 +674,13 @@ jobs:
             MODE_LABEL="PERMISSIVE"
           fi
 
-          FEATURES="KSUN"
-          if [ "${SUSFS_ACTIVE:-false}" = "true" ]; then
-            FEATURES="${FEATURES} + SUSFS"
+          if [ "${KSU_ACTIVE:-false}" = "true" ]; then
+            FEATURES="KSUN"
+            if [ "${SUSFS_ACTIVE:-false}" = "true" ]; then
+              FEATURES="${FEATURES} + SUSFS"
+            fi
+          else
+            FEATURES="VANILLA"
           fi
           if [ "${ADIOS_ACTIVE:-false}" = "true" ]; then
             FEATURES="${FEATURES} + ADIOS"
@@ -687,7 +702,11 @@ jobs:
 
           CLEAN_VER="${KERNEL_VER:-5.10}"
           CLEAN_NAME="${{ inputs.local_version }}"
-          ZIP_NAME="AnyKernel3-springs-gki-${CLEAN_VER}${CLEAN_NAME}-${SELINUX_MODE}.zip"
+          VARIANT="vanilla"
+          if [ "${KSU_ACTIVE:-false}" = "true" ]; then
+            VARIANT="ksun"
+          fi
+          ZIP_NAME="AnyKernel3-springs-gki-${CLEAN_VER}${CLEAN_NAME}-${VARIANT}-${SELINUX_MODE}.zip"
           cd AnyKernel3
           zip -r9 "../${ZIP_NAME}" ./*
           cd ..
